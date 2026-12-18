@@ -5,8 +5,12 @@ A small Windows widget that adds a button to the taskbar, next to the system tra
 <!-- Add a screenshot: put it in the repo as screenshot.png -->
 <!-- ![ChatAI screenshot](screenshot.png) -->
 
-![Image 1](Preview/Image%201.png)
-![Image 1](Preview/Image%202.png)
+<table>
+  <tr>
+    <td><img src="Preview/Image%201.png" alt="Image 1" width="400"></td>
+    <td><img src="Preview/Image%202.png" alt="Image 2" width="400"></td>
+  </tr>
+</table>
 ## Features
 
 - **Taskbar button** just left of the tray, with a transparent icon that follows the Windows light/dark theme
