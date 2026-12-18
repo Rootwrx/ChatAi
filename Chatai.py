@@ -1,86 +1,146 @@
-import sys, os, ctypes, time, winreg
+# chatai.py - ChatAI widget for the Windows taskbar (PySide6 + QtWebEngine)
+# Run silently with:  pythonw.exe chatai.py
+import os
+import re
+import sys
+import time
+import ctypes
+import winreg
+import traceback
 from ctypes import wintypes
 
-from PySide6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QWidget,
-                               QVBoxLayout, QHBoxLayout, QGridLayout,
-                               QToolButton, QComboBox, QStackedWidget,
-                               QLabel, QPushButton)
-from PySide6.QtGui import (QIcon, QShortcut, QKeySequence, QPainter, QColor,
-                           QCursor, QPixmap, QImage, QActionGroup,
-                           QPainterPath, QRegion)
+from PySide6.QtCore import (
+    Qt, QUrl, QTimer, QSettings, QSize, QRect, QPoint, QByteArray, QEvent,
+    QStandardPaths, QVariantAnimation, QEasingCurve,
+)
+from PySide6.QtGui import (
+    QIcon, QPixmap, QPainter, QAction, QActionGroup, QRegion, QPainterPath,
+    QColor, QGuiApplication, QKeySequence, QShortcut,
+)
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtCore import (Qt, QUrl, QSettings, QStandardPaths, QTimer, QSize,
-                            QRect, QEvent, QByteArray)
-from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QPushButton,
+    QMenu, QSystemTrayIcon, QLabel, QStackedWidget,
+)
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage, QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
 
-# name shown in the dropdown -> start page. Add more sites here if you like.
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+APP_NAME = "ChatAI"
+SHOW_TRAY_ICON = True          # regular tray icon with the same menu
+PATCH_UA = True                # strip "QtWebEngine/x.y" from the user agent
+
 SERVICES = {
     "ChatGPT": "https://chatgpt.com/",
-    "Claude":  "https://claude.ai/new",
-    "Gemini":  "https://gemini.google.com/app",
-    "Z.ai":    "https://chat.z.ai/",
-    "Arena":   "https://arena.ai/",
+    "Claude": "https://claude.ai/new",
+    "Gemini": "https://gemini.google.com/app",
+    "Z.ai": "https://chat.z.ai/",
+    "Arena": "https://arena.ai/",          # fallback: https://lmarena.ai/
 }
-DEFAULT_SERVICE = "ChatGPT"
-APP_NAME = "ChatAI"
 
-# ---------------------------------------------------------------- Win32 setup
+AUTO_FREE_CHOICES = [(0, "Off"), (5, "After 5 min"), (15, "After 15 min"), (30, "After 30 min")]
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+# ----------------------------------------------------------------------------
+# Crash log (useful with pythonw, where there is no console)
+# ----------------------------------------------------------------------------
+def install_crash_log():
+    def hook(t, v, tb):
+        try:
+            d = os.path.join(os.environ.get("APPDATA", "."), "ChatAI")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "error.log"), "a", encoding="utf-8") as f:
+                f.write(time.strftime("[%Y-%m-%d %H:%M:%S]\n"))
+                traceback.print_exception(t, v, tb, file=f)
+        except Exception:
+            pass
+    sys.excepthook = hook
+
+
+# ----------------------------------------------------------------------------
+# Win32 helpers
+# ----------------------------------------------------------------------------
 user32 = ctypes.windll.user32
-user32.FindWindowW.restype = wintypes.HWND
+dwmapi = ctypes.windll.dwmapi
+kernel32 = ctypes.windll.kernel32
+
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowExW.restype = wintypes.HWND
+user32.FindWindowW.restype = wintypes.HWND
 user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
-
-dwmapi = ctypes.windll.dwmapi
-dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
-                                         ctypes.c_void_p, wintypes.DWORD]
-
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.CreateMutexW.restype = wintypes.HANDLE
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
 
-# Windows 11 (build 22000+) can round window corners natively, with smooth edges.
-# Set to False to always use the manual rounding (custom radius, slightly jagged edges).
-NATIVE_ROUND = sys.getwindowsversion().build >= 22000
+HWND_TOPMOST = wintypes.HWND(-1)
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+GW_HWNDPREV = 3
+
+NATIVE_ROUND = sys.getwindowsversion().build >= 22000   # Windows 11
 
 
 def dwm_set(hwnd, attr, value):
-    v = ctypes.c_int(value)
-    dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+    try:
+        v = ctypes.c_int(value)
+        dwmapi.DwmSetWindowAttribute(wintypes.HWND(int(hwnd)), attr, ctypes.byref(v), ctypes.sizeof(v))
+    except Exception:
+        pass
 
 
 def taskbar_is_light():
-    """True if the Windows taskbar uses the light theme."""
     try:
-        with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
             return winreg.QueryValueEx(k, "SystemUsesLightTheme")[0] == 1
     except OSError:
         return False
 
 
-# ------------------------------------------------- single instance + autostart
 _mutex = None
 
 
 def already_running():
-    """True if another copy of ChatAI is already running (e.g. autostart + manual launch)."""
     global _mutex
     _mutex = kernel32.CreateMutexW(None, False, "Local\\ChatAI_SingleInstance")
-    return ctypes.get_last_error() == 183          # ERROR_ALREADY_EXISTS
+    return ctypes.get_last_error() == 183 or ctypes.GetLastError() == 183
 
 
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+def taskbar_geometry():
+    """Return ((l,t,r,b) of Shell_TrayWnd, (l,t,r,b) of TrayNotifyWnd or None) in physical px."""
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    if not tray:
+        return None
+    r = wintypes.RECT()
+    if not user32.GetWindowRect(tray, ctypes.byref(r)):
+        return None
+    tray_rect = (r.left, r.top, r.right, r.bottom)
+    notify = user32.FindWindowExW(tray, None, "TrayNotifyWnd", None)
+    n_rect = None
+    if notify:
+        nr = wintypes.RECT()
+        if user32.GetWindowRect(notify, ctypes.byref(nr)):
+            n_rect = (nr.left, nr.top, nr.right, nr.bottom)
+    return tray_rect, n_rect
 
 
+# ----------------------------------------------------------------------------
+# Autostart
+# ----------------------------------------------------------------------------
 def launch_command():
-    """Command line Windows runs at login (no console window)."""
-    if getattr(sys, "frozen", False):              # built with PyInstaller
+    if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     exe = sys.executable
     pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
@@ -100,698 +160,944 @@ def autostart_enabled():
 
 def set_autostart(on):
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_SET_VALUE) as k:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             if on:
                 winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, launch_command())
             else:
                 try:
                     winreg.DeleteValue(k, APP_NAME)
-                except FileNotFoundError:
+                except OSError:
                     pass
     except OSError:
         pass
 
 
-# ----------------------------------------------------------------------- icon
-# No background tile: just a chat bubble with the sparkle cut out of it,
-# so the taskbar shows through. The color follows the taskbar theme.
-ICON_SVG = """
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 6 56 56">
-  <path fill="{color}" fill-rule="evenodd"
-    d="M18 14h28a8 8 0 0 1 8 8v16a8 8 0 0 1-8 8H32l-10 9v-9h-4a8 8 0 0 1-8-8V22a8 8 0 0 1 8-8z
-       M32 20l2.6 6.4L41 29l-6.4 2.6L32 38l-2.6-6.4L23 29l6.4-2.6z"/>
-</svg>
-"""
+# ----------------------------------------------------------------------------
+# Icon
+# ----------------------------------------------------------------------------
+# Chat bubble with a sparkle cut out (even-odd fill), transparent background.
+ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<path fill="{COLOR}" fill-rule="evenodd" d="
+M14 8 H50 A8 8 0 0 1 58 16 V38 A8 8 0 0 1 50 46 H30 L18 57 V46 H14 A8 8 0 0 1 6 38 V16 A8 8 0 0 1 14 8 Z
+M32 14 C33.5 22 36 24.5 44 26.5 C36 28.5 33.5 31 32 39 C30.5 31 28 28.5 20 26.5 C28 24.5 30.5 22 32 14 Z"/>
+</svg>"""
 
 
-def make_icon(light_taskbar):
-    here = os.path.dirname(os.path.abspath(__file__))
-    # a custom icon file next to the script wins (use a PNG/SVG with transparency)
+def base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def make_icon(light):
     for name in ("icon.svg", "icon.png", "icon.ico"):
-        path = os.path.join(here, name)
-        if os.path.exists(path):
-            return QIcon(path)
-
-    color = "#202020" if light_taskbar else "#ffffff"
-    renderer = QSvgRenderer(QByteArray(ICON_SVG.format(color=color).encode()))
+        p = os.path.join(base_dir(), name)
+        if os.path.exists(p):
+            return QIcon(p)
+    color = "#1a1a1a" if light else "#ffffff"
+    svg = QByteArray(ICON_SVG.replace("{COLOR}", color).encode("utf-8"))
+    renderer = QSvgRenderer(svg)
     icon = QIcon()
-    for size in (16, 24, 32, 48, 64, 128, 256):
-        img = QImage(size, size, QImage.Format_ARGB32)
-        img.fill(0)                                  # fully transparent
-        p = QPainter(img)
+    for s in (16, 20, 24, 32, 40, 48, 64):
+        pm = QPixmap(s, s)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
         renderer.render(p)
         p.end()
-        icon.addPixmap(QPixmap.fromImage(img))
+        icon.addPixmap(pm)
     return icon
 
 
-# ------------------------------------------------------------------- web view
+# ----------------------------------------------------------------------------
+# Styles
+# ----------------------------------------------------------------------------
+MENU_QSS = """
+QMenu { background:#2b2b2b; color:#eeeeee; border:1px solid #444; padding:4px; }
+QMenu::item { padding:6px 22px; border-radius:4px; }
+QMenu::item:selected { background:#3d4a6b; }
+QMenu::item:disabled { color:#777; }
+QMenu::separator { height:1px; background:#444; margin:4px 8px; }
+"""
+
+POPUP_QSS = MENU_QSS + """
+#root { background:#1e1e1e; }
+#header { background:#262626; border-bottom:1px solid #333; }
+#placeholder { background:#1e1e1e; }
+QLabel { color:#cfcfcf; font-size:13px; }
+QPushButton { background:transparent; border:none; border-radius:6px; color:#e6e6e6;
+              font-size:15px; padding:4px 8px; }
+QPushButton:hover { background:#3a3a3a; }
+QPushButton:checked { background:#3d4a6b; }
+QPushButton::menu-indicator { image:none; width:0px; }
+#close:hover { background:#c0392b; }
+#loadbtn { background:#3d4a6b; font-size:13px; padding:8px 18px; }
+#loadbtn:hover { background:#4b5b82; }
+QComboBox { background:#333; color:#eee; border:1px solid #444; border-radius:6px; padding:3px 10px; }
+QComboBox::drop-down { border:none; width:18px; }
+QComboBox QAbstractItemView { background:#2b2b2b; color:#eee; border:1px solid #444;
+                              selection-background-color:#3d4a6b; outline:0; }
+"""
+
+
+# ----------------------------------------------------------------------------
+# Web view (with login-popup support)
+# ----------------------------------------------------------------------------
 class ChatView(QWebEngineView):
-    """Web view that also handles popups (needed for some login flows)."""
-    popups = []
+    def __init__(self, profile, parent=None):
+        super().__init__(parent)
+        self._profile = profile
+        self.popups = []
+        page = QWebEnginePage(profile, self)
+        page.setBackgroundColor(QColor("#1e1e1e"))
+        page.settings().setAttribute(QWebEngineSettings.JavascriptCanAccessClipboard, True)
+        page.settings().setAttribute(QWebEngineSettings.JavascriptCanOpenWindows, True)
+        self.setPage(page)
 
-    def __init__(self, profile):
-        super().__init__()
-        self.setPage(QWebEnginePage(profile, self))
-
-    def createWindow(self, _type):
-        v = ChatView(self.page().profile())
+    def createWindow(self, wtype):
+        v = ChatView(self._profile, self.window())
+        v.setWindowFlags(Qt.Window)
+        v.setWindowTitle("Sign in")
+        v.resize(520, 720)
         v.setAttribute(Qt.WA_DeleteOnClose)
-        v.resize(500, 700)
+        v.page().windowCloseRequested.connect(v.close)
+        v.destroyed.connect(lambda *_, v=v: self._drop(v))
+        self.popups.append(v)
         v.show()
-        ChatView.popups.append(v)
-        v.destroyed.connect(
-            lambda *_: ChatView.popups.remove(v) if v in ChatView.popups else None)
         return v
 
+    def _drop(self, v):
+        self.popups = [p for p in self.popups if p is not v]
 
-# ------------------------------------------------------------ resize handles
-class EdgeHandle(QWidget):
-    """Thin strip on the left edge, top edge, or top-left corner.
-    The window is pinned to the bottom-right, so those are the edges that can move."""
-    SIZE = 6
-
-    def __init__(self, popup, left, top):
-        super().__init__()
-        self.popup, self.left, self.top = popup, left, top
-        s = self.SIZE
-        if left and top:
-            self.setFixedSize(s, s)
-            self.setCursor(Qt.SizeFDiagCursor)
-        elif left:
-            self.setFixedWidth(s)
-            self.setCursor(Qt.SizeHorCursor)
-        else:
-            self.setFixedHeight(s)
-            self.setCursor(Qt.SizeVerCursor)
-
-    def mousePressEvent(self, e):
-        e.accept()          # needed so we receive the move events
-
-    def mouseMoveEvent(self, e):
-        if e.buttons() & Qt.LeftButton:
-            self.popup.resize_from_edges(e.globalPosition().toPoint(), self.left, self.top)
-
-    def mouseReleaseEvent(self, e):
-        self.popup.save_size()
-
-
-# ------------------------------------------------------------------- header
-class Header(QWidget):
-    """Header bar that keeps one child (the service selector) exactly centered."""
-
-    def __init__(self):
-        super().__init__()
-        self.center = None
-
-    def set_center(self, w):
-        self.center = w
-        w.setParent(self)
-        w.raise_()
-        self.recenter()
-
-    def recenter(self):
-        if self.center:
-            self.center.move((self.width() - self.center.width()) // 2,
-                             (self.height() - self.center.height()) // 2)
-
-    def resizeEvent(self, e):
-        self.recenter()
-        super().resizeEvent(e)
-
-
-# ------------------------------------------------------------- chat window
-class ChatPopup(QWidget):
-    MARGIN = 8              # gap from the screen's right edge and from the taskbar (0 = flush)
-    RADIUS = 12             # corner radius in px (Win10 / manual mode; Win11 native is ~8px)
-    MIN_W, MIN_H = 320, 400
-    AUTO_FREE_CHOICES = [(0, "Off"), (5, "After 5 minutes"),
-                         (15, "After 15 minutes"), (30, "After 30 minutes")]
-
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("ChatAI")
-        # frameless = no title bar = cannot be dragged
-        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setObjectName("popup")
-        self.settings = QSettings("ChatAI", "ChatAI")
-        self.last_autohide = 0.0
-        self._anchoring = False
-        self.auto_minutes = self.settings.value("autofree", 0, type=int)
-        self.last_active = {}          # service -> last time it was on screen
-        self.manual_freed = set()      # services the user freed by hand
-
-        # one persistent profile shared by all sites -> stay logged in between runs
-        base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
-        self.profile = QWebEngineProfile("chatai_profile", self)
-        self.profile.setPersistentStoragePath(os.path.join(base, "storage"))
-        self.profile.setCachePath(os.path.join(base, "cache"))
-        self.profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
-        s = self.profile.settings()
-        s.setAttribute(QWebEngineSettings.JavascriptCanAccessClipboard, True)
-        s.setAttribute(QWebEngineSettings.JavascriptCanPaste, True)
-
-        # ---- one web view per service, created when first needed ----
-        self.stack = QStackedWidget()
-        self.views = {}
-
-        # placeholder shown while a service is unloaded
-        self.placeholder = QWidget()
-        self.placeholder.setObjectName("placeholder")
-        pl = QVBoxLayout(self.placeholder)
-        pl.setAlignment(Qt.AlignCenter)
-        self.ph_label = QLabel()
-        self.ph_label.setAlignment(Qt.AlignCenter)
-        self.ph_label.setWordWrap(True)
-        self.ph_btn = QPushButton()
-        self.ph_btn.setCursor(Qt.PointingHandCursor)
-        self.ph_btn.clicked.connect(self.load_current)
-        pl.addWidget(self.ph_label)
-        pl.addSpacing(10)
-        pl.addWidget(self.ph_btn, 0, Qt.AlignCenter)
-        self.stack.addWidget(self.placeholder)
-
-        self.build_memory_menu()
-
-        # ---- header bar: [ ... service selector ... memory pin close ] ----
-        header = Header()
-        header.setObjectName("header")
-        header.setFixedHeight(34)
-        hl = QHBoxLayout(header)
-        hl.setContentsMargins(10, 0, 6, 0)
-
-        self.combo = QComboBox()
-        self.combo.addItems(list(SERVICES))
-        self.combo.setFixedSize(130, 26)
-        self.combo.setCursor(Qt.PointingHandCursor)
-        self.combo.setToolTip("Switch between services (Ctrl+Tab)")
-        header.set_center(self.combo)
-
-        self.mem_btn = QToolButton()
-        self.mem_btn.setText("🧹")
-        self.mem_btn.setToolTip("Free memory")
-        self.mem_btn.setCursor(Qt.PointingHandCursor)
-        self.mem_btn.setPopupMode(QToolButton.InstantPopup)
-        self.mem_btn.setMenu(self.mem_menu)
-
-        self.pin = QToolButton()
-        self.pin.setText("📌")
-        self.pin.setCheckable(True)
-        self.pin.setCursor(Qt.PointingHandCursor)
-        self.pin.setChecked(self.settings.value("pinned", False, type=bool))
-        self.pin.toggled.connect(self.on_pin)
-        self.on_pin(self.pin.isChecked())
-
-        close = QToolButton()
-        close.setText("✕")
-        close.setCursor(Qt.PointingHandCursor)
-        close.setToolTip("Close: free memory and hide")
-        close.clicked.connect(self.close_and_free)
-
-        hl.addStretch()
-        hl.addWidget(self.mem_btn)
-        hl.addWidget(self.pin)
-        hl.addWidget(close)
-
-        content = QWidget()
-        cl = QVBoxLayout(content)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(0)
-        cl.addWidget(header)
-        cl.addWidget(self.stack)
-
-        # ---- grid: resize handles on the left/top edges + content ----
-        grid = QGridLayout(self)
-        grid.setContentsMargins(0, 0, 1, 1)       # right/bottom: 1px border only
-        grid.setSpacing(0)
-        grid.addWidget(EdgeHandle(self, True,  True),  0, 0)   # top-left corner
-        grid.addWidget(EdgeHandle(self, False, True),  0, 1)   # top edge
-        grid.addWidget(EdgeHandle(self, True,  False), 1, 0)   # left edge
-        grid.addWidget(content, 1, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setRowStretch(1, 1)
-
-        self.setStyleSheet("""
-            #popup  { background:#171717; border:1px solid #3a3a3a; border-radius:RADIUSpx; }
-            #header { background:#171717; }
-            #placeholder { background:#171717; }
-            #placeholder QLabel { color:#bdbdbd; font-size:13px; }
-            #placeholder QPushButton { background:#19c37d; color:white; border:none;
-                          border-radius:6px; padding:8px 18px; font-weight:600; }
-            #placeholder QPushButton:hover { background:#16a86b; }
-            QToolButton { background:transparent; color:#cfcfcf; border:none;
-                          border-radius:6px; padding:4px 8px; font-size:14px; }
-            QToolButton::menu-indicator { image:none; }
-            QToolButton:hover   { background:#2f2f2f; }
-            QToolButton:checked { background:#19c37d; color:white; }
-            QComboBox { background:#262626; color:#e6e6e6; border:1px solid #3a3a3a;
-                        border-radius:6px; padding:2px 10px; font-weight:600; }
-            QComboBox:hover { border-color:#19c37d; }
-            QComboBox QAbstractItemView { background:#202020; color:#e6e6e6;
-                        border:1px solid #3a3a3a; outline:0;
-                        selection-background-color:#19c37d; selection-color:white; }
-            QMenu { background:#202020; color:#e6e6e6; border:1px solid #3a3a3a; padding:4px; }
-            QMenu::item { padding:6px 22px; border-radius:4px; }
-            QMenu::item:selected { background:#19c37d; color:white; }
-            QMenu::item:disabled { color:#777; }
-            QMenu::separator { height:1px; background:#3a3a3a; margin:4px 6px; }
-        """.replace("RADIUS", str(self.RADIUS)))
-
-        QShortcut(QKeySequence("Esc"), self, self.hide)      # Esc only hides (no freeing)
-        QShortcut(QKeySequence("F5"), self, self.reload)
-        QShortcut(QKeySequence("Ctrl+Tab"), self, self.next_service)
-
-        # restore last used service
-        last = self.settings.value("service", DEFAULT_SERVICE)
-        if last not in SERVICES:
-            last = DEFAULT_SERVICE
-        self.combo.setCurrentText(last)
-        self.combo.currentTextChanged.connect(self.on_combo)
-        self.show_service(last)
-        self.setWindowTitle(f"ChatAI - {last}")
-
-        # periodically free services that have been idle for too long
-        self.mem_timer = QTimer(self)
-        self.mem_timer.timeout.connect(self.auto_free_tick)
-        self.mem_timer.start(30_000)
-
-        self.resize(self.settings.value("size", QSize(430, 650)))
-
-    # ---- rounded corners ----
-    def apply_rounding(self):
-        if NATIVE_ROUND:
+    def has_popups(self):
+        for p in self.popups:
             try:
-                hwnd = int(self.winId())
-                dwm_set(hwnd, 33, 2)            # DWMWA_WINDOW_CORNER_PREFERENCE = ROUND
-                dwm_set(hwnd, 34, 0x003A3A3A)   # DWMWA_BORDER_COLOR (#3a3a3a, BGR)
-                return
-            except Exception:
-                pass                            # fall back to the manual mask
-        self.update_mask()
-
-    def update_mask(self):
-        path = QPainterPath()
-        path.addRoundedRect(self.rect(), self.RADIUS, self.RADIUS)
-        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
-
-    def showEvent(self, e):
-        super().showEvent(e)
-        self.apply_rounding()
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        if not NATIVE_ROUND:
-            self.update_mask()
-
-    # ---- services ----
-    @property
-    def service(self):
-        return self.combo.currentText()
-
-    @property
-    def view(self):
-        """Web view of the current service, or None if it is unloaded."""
-        return self.views.get(self.service)
-
-    def view_for(self, name):
-        if name not in self.views:
-            v = ChatView(self.profile)
-            v.setUrl(QUrl(SERVICES[name]))
-            self.views[name] = v
-            self.stack.addWidget(v)
-        return self.views[name]
-
-    def show_service(self, name):
-        """Show a service: its page if loaded, the placeholder if freed by hand,
-        otherwise load it now."""
-        if name in self.views:
-            self.stack.setCurrentWidget(self.views[name])
-        elif name in self.manual_freed:
-            self.show_placeholder(name)
-        else:
-            self.stack.setCurrentWidget(self.view_for(name))
-        self.last_active[name] = time.monotonic()
-
-    def show_placeholder(self, name):
-        self.ph_label.setText(f"{name} was unloaded to free memory.\n"
-                              "Your conversations are safe on the website.")
-        self.ph_btn.setText(f"Load {name}")
-        self.stack.setCurrentWidget(self.placeholder)
-
-    def load_current(self):
-        self.manual_freed.discard(self.service)
-        self.show_service(self.service)
-
-    def on_combo(self, name):
-        if name not in SERVICES:
-            return
-        self.settings.setValue("service", name)
-        self.manual_freed.discard(name)      # picking it again loads it
-        self.show_service(name)
-        self.setWindowTitle(f"ChatAI - {name}")
-
-    def next_service(self):
-        self.combo.setCurrentIndex((self.combo.currentIndex() + 1) % self.combo.count())
-
-    def reload(self):
-        if self.view:
-            self.view.reload()
-        else:
-            self.load_current()
-
-    # ---- memory ----
-    def build_memory_menu(self):
-        self.mem_menu = QMenu("Free memory", self)
-        self.free_actions = {}
-        for name in SERVICES:
-            a = self.mem_menu.addAction(name)
-            a.triggered.connect(lambda _=False, n=name: self.free_service(n, manual=True))
-            self.free_actions[name] = a
-        self.mem_menu.addAction("Free all + clear cache", self.free_all)
-        self.mem_menu.addSeparator()
-
-        sub = self.mem_menu.addMenu("Auto-free idle services")
-        group = QActionGroup(self)
-        self.auto_actions = {}
-        for mins, label in self.AUTO_FREE_CHOICES:
-            a = sub.addAction(label)
-            a.setCheckable(True)
-            group.addAction(a)
-            a.triggered.connect(lambda _=False, m=mins: self.set_auto_free(m))
-            self.auto_actions[mins] = a
-        self.mem_menu.aboutToShow.connect(self.refresh_memory_menu)
-
-    def refresh_memory_menu(self):
-        for name, a in self.free_actions.items():
-            loaded = name in self.views
-            a.setText(f"Free {name}" + ("" if loaded else "  (not loaded)"))
-            a.setEnabled(loaded)
-        for mins, a in self.auto_actions.items():
-            a.setChecked(mins == self.auto_minutes)
-
-    def set_auto_free(self, minutes):
-        self.auto_minutes = minutes
-        self.settings.setValue("autofree", minutes)
-
-    def free_service(self, name, manual=False):
-        """Destroy a service's web view. Chromium then ends its renderer process."""
-        v = self.views.pop(name, None)
-        if v is None:
-            return
-        self.stack.removeWidget(v)
-        v.stop()
-        v.deleteLater()
-        if manual:
-            self.manual_freed.add(name)
-        if name == self.service:
-            self.show_placeholder(name)
-
-    def free_all(self):
-        for name in list(self.views):
-            self.free_service(name, manual=True)
-        self.profile.clearHttpCache()
-
-    def close_and_free(self):
-        """The X button: close login popups, free every service, then hide.
-        Everything reloads automatically the next time the window opens."""
-        for p in list(ChatView.popups):
-            p.close()
-        for name in list(self.views):
-            self.free_service(name)          # not 'manual' -> no Load button needed
-        self.manual_freed.clear()
-        self.hide()
-
-    def auto_free_tick(self):
-        now = time.monotonic()
-        for name in list(self.views):
-            if name == self.service and self.isVisible():
-                self.last_active[name] = now          # being used right now
-            elif self.auto_minutes and now - self.last_active.get(name, now) > self.auto_minutes * 60:
-                self.free_service(name)               # auto: reloads when you come back
-
-    # ---- fixed bottom-right position ----
-    def work_area(self):
-        return QApplication.primaryScreen().availableGeometry()   # screen minus taskbar
-
-    def anchor_to_corner(self):
-        g = self.work_area()
-        w = max(self.MIN_W, min(self.width(),  g.width()  - 2 * self.MARGIN))
-        h = max(self.MIN_H, min(self.height(), g.height() - 2 * self.MARGIN))
-        x = g.right()  + 1 - self.MARGIN - w
-        y = g.bottom() + 1 - self.MARGIN - h
-        self._anchoring = True
-        self.setGeometry(x, y, w, h)
-        self._anchoring = False
-
-    def resize_from_edges(self, global_pos, left, top):
-        """Width/height are measured from the fixed bottom-right corner."""
-        g = self.work_area()
-        right  = g.right()  + 1 - self.MARGIN
-        bottom = g.bottom() + 1 - self.MARGIN
-        w, h = self.width(), self.height()
-        if left:
-            w = max(self.MIN_W, min(right - global_pos.x(), g.width() - 2 * self.MARGIN))
-        if top:
-            h = max(self.MIN_H, min(bottom - global_pos.y(), g.height() - 2 * self.MARGIN))
-        self._anchoring = True
-        self.setGeometry(right - w, bottom - h, w, h)
-        self._anchoring = False
-
-    def save_size(self):
-        self.settings.setValue("size", self.size())
-
-    def moveEvent(self, e):
-        # if anything moves the window (Alt+drag, Win+arrows, ...), put it back
-        if self.isVisible() and not self._anchoring:
-            QTimer.singleShot(0, self.anchor_to_corner)
-        super().moveEvent(e)
-
-    # ---- pin ----
-    @property
-    def pinned(self):
-        return self.pin.isChecked()
-
-    def on_pin(self, checked):
-        self.settings.setValue("pinned", checked)
-        self.pin.setToolTip("Pinned: stays open" if checked
-                            else "Pin: stay open when clicking outside")
-
-    # ---- auto-hide when clicking outside (hides only, never frees) ----
-    def changeEvent(self, e):
-        if e.type() == QEvent.ActivationChange and not self.isActiveWindow():
-            QTimer.singleShot(150, self.maybe_autohide)
-        super().changeEvent(e)
-
-    def belongs_to_us(self, w):
-        while w is not None:
-            if w is self or w in ChatView.popups:
-                return True
-            w = w.parentWidget()
+                if p.isVisible():
+                    return True
+            except RuntimeError:
+                pass
         return False
 
-    def maybe_autohide(self):
-        if self.pinned or not self.isVisible() or self.isActiveWindow():
-            return
-        if QApplication.activePopupWidget():                 # dropdown, menus etc.
-            return
-        if any(p.isVisible() for p in ChatView.popups):      # login popup open
-            return
-        if self.belongs_to_us(QApplication.activeWindow()):  # our own dialog
-            return
-        self.last_autohide = time.monotonic()
-        self.hide()
-
-    # ---- show / hide ----
-    def toggle(self):
-        if self.isVisible():
-            self.hide()
-            return
-        # clicking the taskbar button while open first triggers auto-hide;
-        # don't immediately reopen in that case
-        if time.monotonic() - self.last_autohide < 0.35:
-            return
-        self.open_popup()
-
-    def open_popup(self):
-        # bring back a service that was freed by X or auto-free while hidden
-        if self.service not in self.views and self.service not in self.manual_freed:
-            self.show_service(self.service)
-        self.last_active[self.service] = time.monotonic()
-        self.anchor_to_corner()
-        self.show()
-        self.anchor_to_corner()
-        self.raise_()
-        self.activateWindow()
-
-    def new_chat(self):
-        self.manual_freed.discard(self.service)
-        self.show_service(self.service)
-        self.view.setUrl(QUrl(SERVICES[self.service]))
-        if not self.isVisible():
-            self.open_popup()
-
-    def hideEvent(self, e):
-        self.save_size()
-        super().hideEvent(e)
-
-    def closeEvent(self, e):          # e.g. Alt+F4 behaves like the X button
-        e.ignore()
-        self.close_and_free()
+    def close_popups(self):
+        for p in list(self.popups):
+            try:
+                p.close()
+            except RuntimeError:
+                pass
+        self.popups = []
 
 
-# ---------------------------------------------------------- taskbar button
-class TaskbarButton(QWidget):
-    WIDTH = 44
-    ICON_SIZE = 24
-
-    def __init__(self, popup, icon, menu):
-        super().__init__()
-        self.popup, self.icon, self.menu = popup, icon, menu
-        self.hover = False
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WA_Hover)
-        self.setToolTip("ChatAI")
-
-        # Keeps the button alive across logins and explorer.exe restarts:
-        # it appears as soon as the taskbar exists and is re-placed every second.
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.keep_on_top)
-        self.timer.start(1000)
-        self.keep_on_top()
-
-    def set_icon(self, icon):
-        self.icon = icon
-        self.update()
-
-    def taskbar_ready(self):
-        return bool(user32.FindWindowW("Shell_TrayWnd", None))
-
-    def tray_left(self, screen):
-        """Left edge of the notification area, in logical pixels."""
-        try:
-            task = user32.FindWindowW("Shell_TrayWnd", None)
-            tray = user32.FindWindowExW(task, None, "TrayNotifyWnd", None)
-            r = wintypes.RECT()
-            user32.GetWindowRect(tray, ctypes.byref(r))
-            if r.right - r.left > 0:
-                return int(r.left / screen.devicePixelRatio())
-        except Exception:
-            pass
-        return screen.geometry().right() - 300   # fallback
-
-    def reposition(self):
-        scr = QApplication.primaryScreen()
-        full, avail = scr.geometry(), scr.availableGeometry()
-        th = full.height() - avail.height()
-        if th <= 0:
-            th = 48
-        x = self.tray_left(scr) - self.WIDTH - 4
-        self.setGeometry(QRect(x, full.bottom() + 1 - th, self.WIDTH, th))
-
-    def keep_on_top(self):
-        if not self.taskbar_ready():              # still booting, or explorer restarting
-            if self.isVisible():
-                self.hide()
-            return
-        self.reposition()
-        if not self.isVisible():
-            self.show()
-        # HWND_TOPMOST = -1; NOMOVE|NOSIZE|NOACTIVATE = 0x13
-        user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x0013)
-
-    def enterEvent(self, e):
-        self.hover = True
-        self.update()
-
-    def leaveEvent(self, e):
-        self.hover = False
-        self.update()
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        # alpha=1 keeps the area clickable while looking fully transparent
-        p.fillRect(self.rect(), QColor(255, 255, 255, 40 if self.hover else 1))
-        sz = self.ICON_SIZE
-        self.icon.paint(p, (self.width() - sz) // 2, (self.height() - sz) // 2, sz, sz)
+# ----------------------------------------------------------------------------
+# Resize handle (left / top / top-left)
+# ----------------------------------------------------------------------------
+class EdgeHandle(QWidget):
+    def __init__(self, popup, edges, cursor):
+        super().__init__(popup)
+        self.popup = popup
+        self.edges = edges
+        self.setCursor(cursor)
+        self._start = None
+        self._w0 = self._h0 = 0
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self.popup.toggle()
+            self._start = e.globalPosition().toPoint()
+            self._w0, self._h0 = self.popup.width(), self.popup.height()
+
+    def mouseMoveEvent(self, e):
+        if self._start is None:
+            return
+        d = e.globalPosition().toPoint() - self._start
+        w = self._w0 - d.x() if "l" in self.edges else self._w0
+        h = self._h0 - d.y() if "t" in self.edges else self._h0
+        self.popup.resize_anchored(w, h)
+
+    def mouseReleaseEvent(self, e):
+        if self._start is not None:
+            self._start = None
+            self.popup.save_size()
+
+
+# ----------------------------------------------------------------------------
+# Header
+# ----------------------------------------------------------------------------
+class Header(QWidget):
+    HEIGHT = 40
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+        self.setObjectName("header")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(self.HEIGHT)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(2)
+        lay.addStretch(1)
+
+        self.free_btn = QPushButton("🧹")
+        self.free_btn.setToolTip("Free memory")
+        self.free_menu = QMenu(self.free_btn)
+        self.free_menu.aboutToShow.connect(lambda: popup.populate_free_menu(self.free_menu))
+        self.free_btn.setMenu(self.free_menu)
+
+        self.pin_btn = QPushButton("📌")
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setToolTip("Pin: keep open when clicking outside")
+        self.pin_btn.toggled.connect(popup.set_pinned)
+
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setObjectName("close")
+        self.close_btn.setToolTip("Close (free memory and hide)")
+        self.close_btn.clicked.connect(lambda *_: popup.close_and_free())
+
+        for b in (self.free_btn, self.pin_btn, self.close_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            lay.addWidget(b)
+
+        # Exactly centered: not part of the layout, positioned manually.
+        self.combo = QComboBox(self)
+        self.combo.setFixedSize(150, 28)
+        self.combo.addItems(list(SERVICES))
+        self.combo.raise_()
+
+    def _center_combo(self):
+        self.combo.move((self.width() - self.combo.width()) // 2,
+                        (self.height() - self.combo.height()) // 2)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._center_combo()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._center_combo()
+
+
+# ----------------------------------------------------------------------------
+# Main popup window
+# ----------------------------------------------------------------------------
+class ChatPopup(QWidget):
+    MARGIN = 8
+    RADIUS = 12
+    EDGE = 6
+    MIN_W, MIN_H = 320, 400
+    ANIMATE = True          # set False to disable slide up / slide down
+    ANIM_MS = 220           # slide-up duration
+    HIDE_MS = 180           # slide-down duration
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle(APP_NAME)
+        self.setObjectName("root")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(POPUP_QSS)
+
+        self.settings = QSettings("ChatAI", "ChatAI")
+        self.pinned = self.settings.value("pinned", False, type=bool)
+        svc = self.settings.value("service", "ChatGPT")
+        self.current = svc if svc in SERVICES else "ChatGPT"
+        self.autofree = self.settings.value("autofree", 0, type=int)
+
+        self.views = {}
+        self.last_used = {}
+        self.manual_freed = set()
+        self.last_autohide = 0.0
+        self._anchoring = False
+        self._animating = False      # a slide (up or down) is running
+        self._hiding = False         # the running slide is a slide-down
+        self._hide_auto = False      # hide was triggered by click-outside
+        self._free_after_hide = False
+        self._clip = None
+        self._dwm_done = False
+        self._quitting = False
+        self._slide_down = False
+
+        self._init_profile()
+        self._build_ui()
+
+        # slide animation (shared by show and hide)
+        self.anim = QVariantAnimation(self)
+        self.anim.valueChanged.connect(self.on_anim_step)
+        self.anim.finished.connect(self.end_slide)
+
+        self.resize(self.load_size())
+
+        QShortcut(QKeySequence("Esc"), self, activated=lambda: self.slide_hide())
+
+        self.free_timer = QTimer(self)
+        self.free_timer.timeout.connect(self.auto_free_tick)
+        self.free_timer.start(30_000)
+
+        QGuiApplication.primaryScreen().availableGeometryChanged.connect(self._screen_changed)
+
+    # ---- setup ------------------------------------------------------------
+    def _init_profile(self):
+        self.profile = QWebEngineProfile("chatai_profile", self)
+        base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+        self.profile.setPersistentStoragePath(os.path.join(base, "storage"))
+        self.profile.setCachePath(os.path.join(base, "cache"))
+        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
+        if PATCH_UA:
+            ua = self.profile.httpUserAgent()
+            self.profile.setHttpUserAgent(re.sub(r"\s*QtWebEngine/\S+", "", ua))
+
+    def _build_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.header = Header(self)
+        lay.addWidget(self.header)
+
+        self.stack = QStackedWidget()
+        lay.addWidget(self.stack, 1)
+
+        # placeholder page (shown when a service was freed manually)
+        self.placeholder = QWidget()
+        self.placeholder.setObjectName("placeholder")
+        self.placeholder.setAttribute(Qt.WA_StyledBackground, True)
+        pl = QVBoxLayout(self.placeholder)
+        pl.addStretch(1)
+        self.ph_label = QLabel("")
+        self.ph_label.setAlignment(Qt.AlignCenter)
+        pl.addWidget(self.ph_label)
+        self.load_btn = QPushButton("Load")
+        self.load_btn.setObjectName("loadbtn")
+        self.load_btn.setCursor(Qt.PointingHandCursor)
+        self.load_btn.clicked.connect(lambda *_: self.load_current())
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.load_btn)
+        row.addStretch(1)
+        pl.addLayout(row)
+        pl.addStretch(1)
+        self.stack.addWidget(self.placeholder)
+
+        # header wiring
+        self.header.combo.blockSignals(True)
+        self.header.combo.setCurrentText(self.current)
+        self.header.combo.blockSignals(False)
+        self.header.combo.currentTextChanged.connect(self.switch_service)
+        self.header.pin_btn.blockSignals(True)
+        self.header.pin_btn.setChecked(self.pinned)
+        self.header.pin_btn.blockSignals(False)
+
+        # resize handles
+        self.h_left = EdgeHandle(self, "l", Qt.SizeHorCursor)
+        self.h_top = EdgeHandle(self, "t", Qt.SizeVerCursor)
+        self.h_corner = EdgeHandle(self, "lt", Qt.SizeFDiagCursor)
+
+    # ---- geometry ---------------------------------------------------------
+    def work_area(self):
+        return QGuiApplication.primaryScreen().availableGeometry()
+
+    def target_pos(self):
+        wa = self.work_area()
+        return QPoint(wa.right() + 1 - self.width() - self.MARGIN,
+                      wa.bottom() + 1 - self.height() - self.MARGIN)
+
+    def offscreen_pos(self):
+        """Resting place below the work area (hidden behind the taskbar edge)."""
+        return QPoint(self.target_pos().x(), self.work_area().bottom() + 1)
+
+    def anchor_to_corner(self):
+        p = self.target_pos()
+        if self.pos() != p:
+            self._anchoring = True
+            self.move(p)
+            self._anchoring = False
+
+    def load_size(self):
+        v = self.settings.value("size")
+        w, h = 420, 640
+        if isinstance(v, QSize):
+            w, h = v.width(), v.height()
+        elif isinstance(v, str):
+            try:
+                a, b = re.findall(r"\d+", v)[:2]
+                w, h = int(a), int(b)
+            except Exception:
+                pass
+        return self._clamp(w, h)
+
+    def _clamp(self, w, h):
+        wa = self.work_area()
+        w = max(self.MIN_W, min(w, wa.width() - 2 * self.MARGIN))
+        h = max(self.MIN_H, min(h, wa.height() - 2 * self.MARGIN))
+        return QSize(w, h)
+
+    def save_size(self):
+        self.settings.setValue("size", QSize(self.width(), self.height()))
+
+    def resize_anchored(self, w, h):
+        if self._animating:
+            return
+        s = self._clamp(w, h)
+        wa = self.work_area()
+        x = wa.right() + 1 - s.width() - self.MARGIN
+        y = wa.bottom() + 1 - s.height() - self.MARGIN
+        self._anchoring = True
+        self.setGeometry(x, y, s.width(), s.height())
+        self._anchoring = False
+
+    def _screen_changed(self, *_):
+        if self.isVisible() and not self._animating:
+            self.anchor_to_corner()
+
+    def update_mask(self):
+        w, h = self.width(), self.height()
+        clipping = self._animating and self._clip is not None and self._clip < h
+        if NATIVE_ROUND:
+            if clipping:
+                self.setMask(QRegion(0, 0, w, max(1, self._clip)))
+            else:
+                self.clearMask()
+            return
+        path = QPainterPath()
+        path.addRoundedRect(0, 0, w, h, self.RADIUS, self.RADIUS)
+        region = QRegion(path.toFillPolygon().toPolygon())
+        if clipping:
+            region = region.intersected(QRegion(0, 0, w, max(1, self._clip)))
+        self.setMask(region)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        w, h, E = self.width(), self.height(), self.EDGE
+        self.h_left.setGeometry(0, E, E, max(0, h - E))
+        self.h_top.setGeometry(E, 0, max(0, w - E), E)
+        self.h_corner.setGeometry(0, 0, E, E)
+        for hd in (self.h_left, self.h_top, self.h_corner):
+            hd.raise_()
+        self.update_mask()
+        if self.isVisible() and not self._animating:
+            self.anchor_to_corner()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        if self.isVisible() and not self._anchoring and not self._animating:
+            QTimer.singleShot(0, self.anchor_to_corner)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._dwm_done:
+            self._dwm_done = True
+            if NATIVE_ROUND:
+                hwnd = int(self.winId())
+                dwm_set(hwnd, 33, 2)            # DWMWA_WINDOW_CORNER_PREFERENCE = ROUND
+                dwm_set(hwnd, 34, 0x003A3A3A)   # DWMWA_BORDER_COLOR
+
+    # ---- slide animation --------------------------------------------------
+    def _move_raw(self, pos):
+        self._anchoring = True
+        self.move(pos)
+        self._anchoring = False
+
+    def _below_taskbar(self):
+        """Put this window right under the taskbar in the topmost band."""
+        try:
+            tray = user32.FindWindowW("Shell_TrayWnd", None)
+            if tray:
+                user32.SetWindowPos(wintypes.HWND(int(self.winId())), tray, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _restore_topmost(self):
+        try:
+            user32.SetWindowPos(wintypes.HWND(int(self.winId())), HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _start_slide(self, start, end, easing, ms):
+        self.anim.stop()
+        self._slide_down = end.y() > start.y()
+        self.anim.setDuration(ms)
+        self.anim.setEasingCurve(easing)
+        self.anim.setStartValue(start)
+        self.anim.setEndValue(end)
+        self._animating = True
+        self._below_taskbar()          # taskbar draws over us while sliding
+        self.on_anim_step(start)
+        self.anim.start()
+
+    def on_anim_step(self, pos):
+        pos = QPoint(pos)
+        visible = self.work_area().bottom() + 1 - pos.y()
+        clip = max(1, min(self.height(), visible))
+        if self._slide_down:
+            # shrink the mask first, then move: never shows anything below the work area
+            self._clip = clip
+            self.update_mask()
+            self._move_raw(pos)
+        else:
+            # move first, then grow the mask
+            self._move_raw(pos)
+            self._clip = clip
+            self.update_mask()
+
+    def end_slide(self):
+        if self._hiding:
+            self._real_hide()
+            return
+        self._animating = False
+        self._clip = None
+        self.anchor_to_corner()
+        self.update_mask()
+        self._restore_topmost()
+
+    # ---- open / hide ------------------------------------------------------
+    def _activate(self):
+        self.raise_()
+        self.activateWindow()
+        try:
+            user32.SetForegroundWindow(int(self.winId()))
+        except Exception:
+            pass
+        w = self.stack.currentWidget()
+        if w is not None:
+            w.setFocus()
+
+    def open_popup(self):
+        if self.isVisible():
+            if self._hiding:
+                # changed our mind mid slide-down: slide back up from here
+                self._hiding = False
+                self._free_after_hide = False
+                self._hide_auto = False
+                self._start_slide(self.pos(), self.target_pos(),
+                                  QEasingCurve.OutCubic, self.ANIM_MS)
+            self._activate()
+            return
+
+        self.show_service(self.current)
+        final = self.target_pos()
+        if self.ANIMATE:
+            start = self.offscreen_pos()
+            self._hiding = False
+            self._animating = True
+            self._clip = 1
+            self.update_mask()
+            self._anchoring = True
+            self.move(start)
+            self._anchoring = False
+            self.show()
+            self._activate()
+            self._start_slide(start, final, QEasingCurve.OutCubic, self.ANIM_MS)
+        else:
+            self._anchoring = True
+            self.move(final)
+            self._anchoring = False
+            self.show()
+            self._activate()
+
+    def slide_hide(self, auto=False):
+        """Hide with a slide-down. Every normal hide path goes through here."""
+        if not self.isVisible() or self._hiding:
+            return
+        if not self.ANIMATE or self._quitting:
+            self._hide_auto = auto
+            self._real_hide()
+            return
+        self._hiding = True
+        self._hide_auto = auto
+        self._clip = self.height()
+        self._start_slide(self.pos(), self.offscreen_pos(), QEasingCurve.InCubic, self.HIDE_MS)
+
+    def _real_hide(self):
+        """Actually hide the window (after the slide-down, or immediately)."""
+        self.anim.stop()
+        self._hiding = False
+        self._animating = False
+        self._clip = None
+        QWidget.hide(self)
+        if self._hide_auto:
+            self.last_autohide = time.monotonic()
+        self._hide_auto = False
+        if self._free_after_hide:
+            self._free_after_hide = False
+            self._free_everything()
+
+    def hideEvent(self, e):
+        # also covers hides that bypass slide_hide
+        self.anim.stop()
+        self._hiding = False
+        self._animating = False
+        self._clip = None
+        self.update_mask()
+        super().hideEvent(e)
+
+    def toggle_popup(self):
+        if self.isVisible():
+            if not self._hiding:
+                self.slide_hide()
+        elif time.monotonic() - self.last_autohide > 0.35:
+            self.open_popup()
+
+    # ---- click outside / focus -------------------------------------------
+    def changeEvent(self, e):
+        if e.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            QTimer.singleShot(60, self.maybe_autohide)
+        super().changeEvent(e)
+
+    def maybe_autohide(self):
+        if not self.isVisible() or self._hiding or self.pinned or self.isActiveWindow():
+            return
+        if QApplication.activePopupWidget() or QApplication.activeModalWidget():
+            return
+        aw = QApplication.activeWindow()
+        if aw is not None and aw is not self:      # login popup or own dialog
+            return
+        v = self.views.get(self.current)
+        if v is not None and v.has_popups():
+            return
+        self.last_autohide = time.monotonic()
+        self.slide_hide(auto=True)
+
+    def set_pinned(self, on):
+        self.pinned = bool(on)
+        self.settings.setValue("pinned", self.pinned)
+
+    # ---- close / quit -----------------------------------------------------
+    def _free_everything(self):
+        for name in list(self.views):
+            self.free_service(name, manual=False, refresh=False)
+        self.manual_freed.clear()
+
+    def close_and_free(self):
+        """✕ / Alt+F4: slide down, then free every service."""
+        if self.isVisible():
+            self._free_after_hide = True
+            self.slide_hide()
+        else:
+            self._free_everything()
+
+    def closeEvent(self, e):
+        if self._quitting:
+            e.accept()
+            return
+        e.ignore()
+        self.close_and_free()
+
+    def quit_app(self):
+        self._quitting = True
+        self._free_after_hide = False
+        self._free_everything()
+        self._real_hide()
+        QApplication.quit()
+
+    # ---- services / memory ------------------------------------------------
+    def switch_service(self, name):
+        if name not in SERVICES:
+            return
+        self.current = name
+        self.settings.setValue("service", name)
+        self.show_service(name)
+
+    def show_service(self, name):
+        if name in self.manual_freed:
+            self.ph_label.setText(f"{name} was freed to save memory.")
+            self.load_btn.setText(f"Load {name}")
+            self.stack.setCurrentWidget(self.placeholder)
+            return
+        view = self.views.get(name)
+        if view is None:
+            view = ChatView(self.profile)
+            view.setUrl(QUrl(SERVICES[name]))
+            self.views[name] = view
+            self.stack.addWidget(view)
+        self.last_used[name] = time.monotonic()
+        self.stack.setCurrentWidget(view)
+
+    def load_current(self):
+        self.manual_freed.discard(self.current)
+        self.show_service(self.current)
+
+    def free_service(self, name, manual=True, refresh=True):
+        view = self.views.pop(name, None)
+        if view is not None:
+            view.close_popups()
+            self.stack.removeWidget(view)
+            view.stop()
+            view.deleteLater()
+            if manual:
+                self.manual_freed.add(name)
+        if refresh and name == self.current:
+            self.show_service(self.current)
+
+    def free_all_and_clear(self):
+        for name in list(self.views):
+            self.free_service(name, manual=True, refresh=False)
+        self.profile.clearHttpCache()
+        self.show_service(self.current)
+
+    def set_autofree(self, minutes):
+        self.autofree = minutes
+        self.settings.setValue("autofree", minutes)
+
+    def auto_free_tick(self):
+        now = time.monotonic()
+        if self.isVisible() and self.current in self.views:
+            self.last_used[self.current] = now
+        if self.autofree <= 0:
+            return
+        limit = self.autofree * 60
+        for name in list(self.views):
+            if self.isVisible() and name == self.current:
+                continue
+            if self.views[name].has_popups():
+                continue
+            if now - self.last_used.get(name, now) > limit:
+                self.free_service(name, manual=False)
+
+    def populate_free_menu(self, menu):
+        menu.clear()
+        for name in SERVICES:
+            loaded = name in self.views
+            a = menu.addAction(f"Free {name}" + ("" if loaded else "  (not loaded)"))
+            a.setEnabled(loaded)
+            a.triggered.connect(lambda _=False, n=name: self.free_service(n))
+        menu.addSeparator()
+        menu.addAction("Free all + clear cache").triggered.connect(
+            lambda *_: self.free_all_and_clear())
+        menu.addSeparator()
+        sub = menu.addMenu("Auto-free idle services")
+        group = QActionGroup(sub)
+        group.setExclusive(True)
+        for mins, label in AUTO_FREE_CHOICES:
+            a = sub.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(mins == self.autofree)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, m=mins: self.set_autofree(m))
+
+    # ---- actions used by the menu ----------------------------------------
+    def new_chat(self):
+        self.manual_freed.discard(self.current)
+        self.show_service(self.current)
+        v = self.views.get(self.current)
+        if v is not None:
+            v.setUrl(QUrl(SERVICES[self.current]))
+        self.open_popup()
+
+    def reload_current(self):
+        v = self.views.get(self.current)
+        if v is not None:
+            v.reload()
+
+
+# ----------------------------------------------------------------------------
+# Taskbar button (borderless, left of the notification area)
+# ----------------------------------------------------------------------------
+class TaskbarButton(QWidget):
+    W = 32
+    ICON = 20
+
+    def __init__(self, icon, light, on_click, menu):
+        super().__init__()
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                            Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
+        self.setToolTip(APP_NAME)
+        self._icon = icon
+        self._light = light
+        self._hover = False
+        self._down = False
+        self._on_click = on_click
+        self._menu = menu
+        self._geo = None
+        self._miss = 0
+
+        self.timer = QTimer(self)                 # layout / position, 1x per second
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1000)
+
+        self.z_timer = QTimer(self)               # z-order guard, cheap
+        self.z_timer.timeout.connect(self.keep_on_top)
+        self.z_timer.start(150)
+
+        self.tick()
+
+    def set_icon(self, icon, light):
+        self._icon = icon
+        self._light = light
+        self.update()
+
+    def _fail(self):
+        """Hide only after several consecutive bad readings (no flicker)."""
+        self._miss += 1
+        if self._miss >= 3 and self.isVisible():
+            self.hide()
+
+    def keep_on_top(self):
+        """Raise the button only when the taskbar has covered it."""
+        if not self.isVisible():
+            return
+        try:
+            hwnd = wintypes.HWND(int(self.winId()))
+            tray = user32.FindWindowW("Shell_TrayWnd", None)
+            if not tray:
+                return
+            h = user32.GetWindow(hwnd, GW_HWNDPREV)
+            covered = False
+            while h:
+                if h == tray:
+                    covered = True
+                    break
+                h = user32.GetWindow(h, GW_HWNDPREV)
+            if covered:
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def tick(self):
+        info = taskbar_geometry()          # None while explorer is (re)starting
+        if info is None:
+            self._fail()
+            return
+        (tl, tt, tr, tb), notify = info
+        screen = QGuiApplication.primaryScreen()
+        dpr = screen.devicePixelRatio()
+        screen_h_phys = screen.geometry().height() * dpr
+        if (tr - tl) < (tb - tt) or tt < screen_h_phys / 2:   # only a bottom taskbar
+            self._fail()
+            return
+        self._miss = 0
+        if notify and (notify[2] - notify[0]) > 10 and notify[0] > tl + 100:
+            right = notify[0]
+        else:
+            right = tr - int(180 * dpr)
+        th = (tb - tt) / dpr
+        bh = int(min(th, 40))
+        x = int(right / dpr) - self.W - 2
+        y = int(tt / dpr + (th - bh) / 2)
+        geo = QRect(x, y, self.W, bh)
+        if geo != self._geo:
+            self._geo = geo
+            self.setGeometry(geo)
+        if not self.isVisible():
+            self.show()
+            self.keep_on_top()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._hover or self._down:
+            c = QColor(0, 0, 0, 30) if self._light else QColor(255, 255, 255, 32)
+            if self._down:
+                c.setAlpha(c.alpha() + 20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
+        x = (self.width() - self.ICON) // 2
+        y = (self.height() - self.ICON) // 2
+        self._icon.paint(p, QRect(x, y, self.ICON, self.ICON))
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self._down = False
+        self.update()
+
+    def mousePressEvent(self, e):
+        self._down = True
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        was_down = self._down
+        self._down = False
+        self.update()
+        if not was_down or not self.rect().contains(e.position().toPoint()):
+            return
+        if e.button() == Qt.LeftButton:
+            self._on_click()
         elif e.button() == Qt.RightButton:
-            self.menu.exec(QCursor.pos())
+            sz = self._menu.sizeHint()
+            g = self.mapToGlobal(QPoint(0, 0))
+            self._menu.exec(QPoint(g.x() + self.width() - sz.width(), g.y() - sz.height() - 4))
 
 
-# ----------------------------------------------------------------------- main
+# ----------------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------------
 def main():
+    install_crash_log()
     if already_running():
-        sys.exit(0)
+        return
 
     app = QApplication(sys.argv)
+    # Uncomment to store data in %APPDATA%\ChatAI (resets saved logins once):
+    # app.setApplicationName("ChatAI")
     app.setQuitOnLastWindowClosed(False)
 
-    # first run: turn on "Start with Windows". Later runs: keep the registry
-    # path up to date (in case you moved the script), but respect the user's choice.
-    st = QSettings("ChatAI", "ChatAI")
-    if not st.value("autostart_init", False, type=bool):
+    settings = QSettings("ChatAI", "ChatAI")
+    if not settings.value("autostart_init", False, type=bool):
         set_autostart(True)
-        st.setValue("autostart_init", True)
-    elif autostart_enabled():
-        set_autostart(True)
+        settings.setValue("autostart_init", True)
 
     light = taskbar_is_light()
     icon = make_icon(light)
     app.setWindowIcon(icon)
 
     popup = ChatPopup()
-    popup.setWindowIcon(icon)
 
+    # menu shared by the taskbar button and the tray icon
     menu = QMenu()
-    menu.addAction("Open / Hide", popup.toggle)
-    menu.addAction("New chat", popup.new_chat)
-    menu.addAction("Reload", popup.reload)
-    menu.addMenu(popup.mem_menu)              # Free memory submenu
+    menu.setStyleSheet(MENU_QSS)
+    menu.addAction("Open / Hide").triggered.connect(lambda *_: popup.toggle_popup())
+    menu.addAction("New chat").triggered.connect(lambda *_: popup.new_chat())
+    menu.addAction("Reload").triggered.connect(lambda *_: popup.reload_current())
     menu.addSeparator()
-    autostart_action = menu.addAction("Start with Windows")
-    autostart_action.setCheckable(True)
-    autostart_action.toggled.connect(set_autostart)
-    menu.aboutToShow.connect(
-        lambda: autostart_action.setChecked(autostart_enabled()))
+    free_sub = menu.addMenu("Free memory")
+    free_sub.aboutToShow.connect(lambda: popup.populate_free_menu(free_sub))
     menu.addSeparator()
-    menu.addAction("Quit", app.quit)
+    auto_act = QAction("Start with Windows", menu)
+    auto_act.setCheckable(True)
+    auto_act.setChecked(autostart_enabled())
+    auto_act.triggered.connect(lambda on: set_autostart(on))
+    menu.addAction(auto_act)
+    menu.aboutToShow.connect(lambda: auto_act.setChecked(autostart_enabled()))
+    menu.addSeparator()
+    menu.addAction("Quit").triggered.connect(lambda *_: popup.quit_app())
 
-    # regular tray icon too (delete these lines if you only want the taskbar button)
-    tray = QSystemTrayIcon(icon)
-    tray.setToolTip("ChatAI")
-    tray.setContextMenu(menu)
-    tray.activated.connect(lambda r: popup.toggle() if r == QSystemTrayIcon.Trigger else None)
-    tray.show()
-    app.aboutToQuit.connect(tray.hide)   # don't leave a ghost icon behind
+    button = TaskbarButton(icon, light, popup.toggle_popup, menu)
 
-    btn = TaskbarButton(popup, icon, menu)   # keep a reference
+    tray = None
+    if SHOW_TRAY_ICON and QSystemTrayIcon.isSystemTrayAvailable():
+        tray = QSystemTrayIcon(icon)
+        tray.setToolTip(APP_NAME)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: popup.toggle_popup() if reason == QSystemTrayIcon.Trigger else None)
+        tray.show()
 
-    # recolor the icon if the user switches Windows between light and dark
     state = {"light": light}
 
-    def refresh_icon():
-        now = taskbar_is_light()
-        if now != state["light"]:
-            state["light"] = now
-            ic = make_icon(now)
-            btn.set_icon(ic)
-            tray.setIcon(ic)
+    def poll_theme():
+        l = taskbar_is_light()
+        if l != state["light"]:
+            state["light"] = l
+            ic = make_icon(l)
             app.setWindowIcon(ic)
-            popup.setWindowIcon(ic)
+            button.set_icon(ic, l)
+            if tray is not None:
+                tray.setIcon(ic)
 
-    theme_timer = QTimer(app)
-    theme_timer.timeout.connect(refresh_icon)
+    theme_timer = QTimer()
+    theme_timer.timeout.connect(poll_theme)
     theme_timer.start(3000)
 
+    app.aboutToQuit.connect(lambda: tray.hide() if tray is not None else None)
     sys.exit(app.exec())
 
 
